@@ -42,7 +42,7 @@ v是vector的缩写，按照v分类的exec函数包括 execv， execvp, execve, 
 Tips：  
 
 ```
-在使用exec函数族时，一定要加上错误判断语句。exec 很容易执行失败，其中最常见的原因有：
+exec 很容易执行失败，其中最常见的原因有：
 
    ①  找不到文件或路径，此时 errno 被设置为 ENOENT。
 
@@ -64,7 +64,8 @@ int main()
     puts("Begin");
     //fflush(NULL); 不写这一行的话，重定向到文件这一行不会出现（原因是进程image完全被date程序替换了）
     //缓冲区在文件是变成了全缓冲
-
+    
+    //传参从 argv[0]开始
     execlp("date", "date", "+%s", (char*)NULL);
     
     //如果运行到这一行说明exec必定出错了
