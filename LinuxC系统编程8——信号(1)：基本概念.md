@@ -45,6 +45,61 @@ $ ulimit -c 10240 （让core文件的最大size为10M）
 ```
 经过修改之后，如果程序的默认处理是终止+core的话，会产生一个名字是 `core.进程号` 的文件   
 
+# 3. 键盘触发的信号 
+
+以下是由于键盘操作引发的信号：
+
+```
+tips: 事实上这些设置都是line discipline上设置的，我们可以使用stty进行修改
+```
+
+- Ctrl+C  --> SIGINT   
+- Ctrl+\  --> SIGQUIT  
+- Ctrl+Z  --> SIGTSTP  
+
+# 4. 无法被设置的信号  
+
+有两个特殊的信号无法捕获和设置handler，这两个信号是：  
+
+- SIGKILL    
+
+- SIGSTOP   
+
+# 5. 其他易混淆的信号   
+
+- SIGTERM   
+  这个信号是我们使用 kill命令，不给任何参数的时候，默认会发送的信号   
+
+我们在使用 kill 命令的时候，有时候会使用 kill -9 这样的命令，它实际上发送给进程的是 SIGKILL信号（由于SIGKILL信号无法被应用进程所捕获，因此它提供了一种强行结束进程的方式）  
+
+```
+tips:  kill -9 和 kill -SIGKILL 和 kill -KILL 是一样的
+```
+
+# 6. 某些意外的击键导致的情况（非信号）
+
+有时候使用vim或者其他软件时，当不小心按下 Ctrl+S 的时候，发现整个屏幕停止了，这个由于终端的一些设置导致的问题，这个被称为 Software Flow Control(XON/XOFF flow Control)，是老式的终端配置，终端的驱动会在用户按下 Ctrl+S的时候关闭TTY的缓冲区接收机制，从而导致无法在接收新的键盘输入，我们需要按下 Ctrl+Q 恢复 （参考： https://unix.stackexchange.com/questions/72086/ctrl-s-hangs-the-terminal-emulator），注意：这两个组合键并不会产生信号，注意一下  
+
+
+
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
 
 
 
