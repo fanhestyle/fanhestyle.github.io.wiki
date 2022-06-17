@@ -182,7 +182,248 @@ int main(int argc, char **argv) {
 
 # 4. 封装一个简单的令牌桶库  
 
+头文件  
 
+```
+#pragma once
+
+//令牌桶的上限（允许申请多少个令牌桶）
+#define MYTBF_MAX  1024
+//可以通过void方式来隐藏内部实现
+typedef void mytbf_t;
+
+mytbf_t* mytbf_init(int, int);
+int mytbf_fetchtoken(mytbf_t *, int);
+int mytbf_returntoken(mytbf_t*, int);
+int mytbf_destroy(mytbf_t *);
+```
+
+实现文件  
+
+```
+#include "mytbf.h"
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+/*
+模块化编程思想：假设我们编写的模块是在一个大的项目中作为一部分来使用
+我们编写的代码必须要确保进入我们模块和出去我们模块的全局外部状态是
+一致的
+*/
+
+struct mytbf_st {
+  int cps;   //每秒钟的流控（char per second)
+  int burst; //最大令牌值
+  int token; //令牌数
+  int pos;   //令牌桶在数组中的位置
+};
+
+static int inited = 0;
+
+typedef void (*sighandler_t)(int);
+static sighandler_t alarm_handler_save;
+
+//令牌桶的数组
+//库支持1024个不同类型的token，并把它们放在数组中统一管理
+static struct mytbf_st *job[MYTBF_MAX];
+
+static int get_free_pos(void) {
+  for (int i = 0; i < MYTBF_MAX; i++) {
+    if (job[i] == NULL)
+      return i;
+  }
+  return -1;
+}
+
+static void alarm_handler(int s) {
+  alarm(1);
+
+  for (int i = 0; i < MYTBF_MAX; i++) {
+    if (job[i] != NULL) {
+      job[i]->token += job[i]->cps;
+      if (job[i]->token > job[i]->burst)
+        job[i]->token = job[i]->burst;
+    }
+  }
+}
+
+void module_unload() {
+  signal(SIGALRM, alarm_handler_save);
+  alarm(0);
+
+  for (int i = 0; i < MYTBF_MAX; i++) {
+    free(job[i]);
+  }
+}
+
+void module_load() {
+  alarm_handler_save = signal(SIGALRM, alarm_handler);
+  alarm(1);
+
+  //模块卸载的地方，钩子函数，退出模块时调用
+  atexit(module_unload);
+}
+
+mytbf_t *mytbf_init(int cps, int burst) {
+  struct mytbf_st *self;
+
+  if (!inited) {
+    module_load();
+    inited = 1;
+  }
+
+  int pos = get_free_pos();
+  if (pos < 0)
+    return NULL;
+
+  self = malloc(sizeof(*self));
+  if (self == NULL)
+    return NULL;
+
+  self->token = 0;
+  self->cps = cps;
+  self->burst = burst;
+  self->pos = pos;
+
+  job[pos] = self;
+
+  return self;
+}
+
+int mytbf_fetchtoken(mytbf_t *ptr, int size) {
+  struct mytbf_st *me = ptr;
+
+  if (size <= 0)
+    return -EINVAL;
+
+  while (me->token <= 0) {
+    pause();
+  }
+
+  int n = (me->token < size ? me->token : size);
+  me->token -= n;
+
+  return n;
+}
+
+int mytbf_returntoken(mytbf_t *ptr, int size) {
+
+  if (size <= 0)
+    return -EINVAL;
+
+  struct mytbf_st *me = ptr;
+
+  me->token += size;
+  if (me->token > me->burst)
+    me->token = me->burst;
+
+  //即使用户换的个数超过最大值，有一些被丢弃
+  //我们也告诉用户偿还成功
+  return size;
+}
+
+int mytbf_destroy(mytbf_t *ptr) {
+  struct mytbf_st *self = ptr;
+  job[self->pos] = NULL;
+  free(ptr);
+  return 0;
+}
+
+```
+
+使用该库的主体程序   
+
+```
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+
+#include "mytbf.h"
+
+#define BUFSIZE 1024
+#define CPS 10
+#define BURST 100
+
+int main(int argc, char **argv) {
+  int sfd, dfd = STDOUT_FILENO;
+  char buf[BUFSIZE];
+  int len, ret, pos;
+  struct mytbf_t *tbf;
+
+  if (argc < 2) {
+    fprintf(stderr, "Usage: %s <filename> \n", argv[0]);
+    exit(1);
+  }
+
+    tbf = mytbf_init(BUFSIZE, BURST);
+    if(tbf < 0){
+        fprintf(stderr, "mytbf() error"); 
+        exit(1);
+    }
+
+  do {
+    sfd = open(argv[1], O_RDONLY);
+    if (sfd < 0) {
+      if (errno != EINTR) {
+        perror("open()");
+        exit(1);
+      }
+    }
+  } while (sfd < 0);
+
+  while (1) {
+
+    int sz = mytbf_fetchtoken(tbf, BUFSIZE);
+    if(sz < 0){
+        fprintf(stderr, "mytbf_fetch(): %s\n", strerror(-sz));
+        exit(1);
+    }
+
+    while ((len = read(sfd, buf, sz)) < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("read()");
+      break;
+    }
+
+    if (len == 0)
+      break;
+
+    //正常情况下token会自动消耗，完成计数的递减
+    //但是一旦我们发现某些情况下读取到的字符少于
+    //当前token时【比如文件末尾不足sz个字符时】
+    //视频中要求是一次循环把每次申请到的token都消耗完
+    //所以做了这样的处理
+    if(sz - len > 0)
+        mytbf_returntoken(tbf, sz-len);
+
+    pos = 0;
+    while (len > 0) {
+      ret = write(dfd, buf + pos, len);
+      if (ret < 0) {
+        if (errno == EINTR)
+          continue;
+        perror("write()");
+        exit(1);
+      }
+      pos += ret;
+      len -= ret;
+    }
+  }
+
+  close(sfd);
+  mytbf_destroy(tbf);
+
+  exit(0);
+}
+```
 
 
 
