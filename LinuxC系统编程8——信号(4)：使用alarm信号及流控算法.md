@@ -112,7 +112,9 @@ tips: 实现的算法过程中我们使用了 token来替代loop，因为loop是
 #define BRUST 100 //令牌的上限
 #define ALRM_INTERVAL 1
 
-static int token = 0;
+//static int token = 0;
+//下面这行可以确保对于token的取值和赋值操作都是原子操作
+static sig_atomic_t token = 0;
 
 static void alarm_handler(int s) {
   alarm(1);
@@ -148,7 +150,7 @@ int main(int argc, char **argv) {
 
     while (token <= 0)
       pause();
-    token--;
+    token--; //此处可能由于不是原子操作，导致竞争条件，如果修改token类型，可以解决
 
     while ((len = read(sfd, buf, BUFSIZE)) < 0) {
       if (errno == EINTR)
