@@ -172,6 +172,92 @@ pause();
 
 ## 6.2 使用sigsuspend函数  
 
+** 使用sigsuspend函数可以达到这样一个效果： 我们恢复之前的信号屏蔽字的时候立刻进入pause状态，等待信号， 如果接收到信号，那么当信号处理函数运行完毕之后，我们就从pause中返回了**  这样做的效果是：关闭了信号恢复操作和pause操作之间的窗口，让在这期间来的信号可以在pause之后进行处理，而不是在pause之前被处理    
+
+改进之后的代码：   
+
+```
+static void int_handler(int s) { write(1, "!", 1); }
+
+int main() {
+  int i;
+  sigset_t set, oset;
+
+  signal(SIGINT, int_handler);
+
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+
+  while(1) {
+    sigprocmask(SIG_BLOCK, &set, &oset);
+    for (i = 0; i < 5; i++) {
+      write(STDOUT_FILENO, "*", 1);
+      sleep(1);
+    }
+    write(1, "\n", 1);
+    sigsuspend(&oset);
+  }
+
+  exit(0);
+}
+```  
+修改代码之后，运行代码，我们发现出现问题：  
+
+```
+*****   第一次不干预运行，打印出5个*   
+^c!***** 第二次按下ctrl+c，期间不干预，打印出一个！和5个*
+^c^c^c   第三次再按下ctrl+c 程序已经没了反应   
+```
+以上输出的原因在于：    
+第一次运行没什么问题，卡在sigsuspend处，我们首先设置的是oset，此时oset还是没有屏蔽SIGINT的值，当我们按下ctrl+c的时候，我们处理SIGINT打印出!，恢复之前的set（此时的set是屏蔽SIGINT的），于是我们运行到了循环的开始处，我们运行 `sigprocmask(SIG_BLOCK, &set, &oset);` 这一行代码的时候，发现我们的set和oset实际上都是set值了，都是屏蔽SIGINT，于是当我们再运行到sigsuspend处的时候，我们屏蔽oset的时候，此时我们已经屏蔽了SIGINT信号，于是之后无论我们再怎么输入Ctrl+C都没有用处了     
+
+再次修改   
+
+```
+static void int_handler(int s) { write(1, "!", 1); }
+
+int main() {
+  int i;
+  sigset_t set, oset;
+
+  signal(SIGINT, int_handler);
+
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+
+  sigprocmask(SIG_BLOCK, &set, &oset);
+  while(1) {
+    for (i = 0; i < 5; i++) {
+      write(STDOUT_FILENO, "*", 1);
+      sleep(1);
+    }
+    write(1, "\n", 1);
+    sigsuspend(&oset);
+  }
+
+  exit(0);
+}
+
+```
+我们把 `sigprocmask(SIG_BLOCK, &set, &oset);` 这一行移除到循环体之外，这样就可以让我们的oset永远在循环内是 不屏蔽SIGINT的值，于是程序就正常了    
+
+输出如下：  
+
+```
+*****                   第一次不干预
+^C!*****               第二次输入ctrl+c
+^C!***^C^C**       第三次输入ctrl+c之后，在打印*的中途输入ctrl+c，程序会运行到下一行打印一个！并且再打印5个*换行之后才停止
+!*****
+```
+
+
+
+
+
+
+
+
+
 
 
 
