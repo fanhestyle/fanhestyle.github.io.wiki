@@ -142,7 +142,7 @@ sighandler_t signal(int sig, sighandler_t handler)
 
     newDisp.sa_handler = handler;
     sigemptyset(&newDisp.sa_mask);
-    newDisp.sa_flags = SA_RESTART; //会周期性设置闹钟
+    newDisp.sa_flags = SA_RESTART; //会重启某些被信号中断的系统调用，详细列表参考 man 7 signal
 
     if(sigaction(sig,&newDisp,&preDisp) == -1)
         return SIG_ERR;
