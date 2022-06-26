@@ -410,7 +410,25 @@ pselect如果设置信号掩码之后的执行过程如下：
 
 ![20150910170559166](https://user-images.githubusercontent.com/7200719/175806777-d00eea98-d12a-4c5d-8c79-d56886f33311.png)
 
+注意：pselect一般是用来监听文件描述符+指定信号的，它不是用来作为阻塞信号之用，而是用来捕获信号的，一个简单的使用如下：  
 
+```
+sigset_t newmask, oldmask, zeromask;
+sigemptyset(&zeromask);
+sigemptyset(&newmask);
+sigaddset(&newmask, SIGINT);
+sigprocmask(SIG_BLOCK, &newmask, &oldmask); /* block SIGINT */
+if (intr_flag)
+    handle_intr();
+/* handle the signal */
+if ( (nready = pselect ( ... , &zeromask)) < 0) {
+    if (errno == EINTR) {
+       if (intr_flag)
+       handle_intr ();
+    }
+...
+}
+```
 
 
 
