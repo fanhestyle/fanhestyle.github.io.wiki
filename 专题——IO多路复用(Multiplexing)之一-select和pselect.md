@@ -227,8 +227,191 @@ static void str_cli(FILE *fp, int sockfd)
 后来我想了想，发现如果不单独使用一个数组client（就像书中的做法）来记录当前正在通信的客户端的话，用这个array数组记录的话，处理起来有点麻烦。因为我们不确定进程中的其他文件描述符的状况（比如是否有0,1,2被打开着）因此我们在使用array构建rset的时候就需要额外的判断，另外我们每次构造rset都遍历一遍数组效率也有点低   
 
 ```
+#include "utils.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/*
+modified Version to use IO-multiplexing instead of fork a child process
+*/
+
+#define SERV_PORT 8899
+#define LISTENQ 1024
+#define MAXLINE 1024
+
+int max(int fd1, int fd2)
+{
+    return fd1 > fd2 ? fd1 : fd2;
+}
+
+int main(int argc, char **argv)
+{
+    int listenfd, connfd;
+    pid_t childpid;
+    struct sockaddr_in cliaddr, servaddr;
+    socklen_t clilen;
+    int err;
+
+    listenfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenfd < 0)
+    {
+        perror("socket()");
+        exit(1);
+    }
+
+    bzero(&servaddr, sizeof(servaddr));
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_port = htons(SERV_PORT);
+    servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    err = bind(listenfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
+    if (err < 0)
+    {
+        perror("bind()");
+        exit(1);
+    }
+
+    err = listen(listenfd, LISTENQ);
+    if (err < 0)
+    {
+        perror("listen()");
+        exit(1);
+    }
+
+    int maxClientCnt = 0;
+    int maxfdCnt = listenfd;
+    fd_set fdsets, rset;
+
+    int clients[FD_SETSIZE];
+    for (int i = 0; i < FD_SETSIZE; i++)
+        clients[i] = -1;
+
+    FD_SET(listenfd, &fdsets);
+
+    while (true)
+    {
+        rset = fdsets;
+        int nread = select(maxfdCnt+1, &rset, NULL, NULL, NULL);
+        if (nread < 0)
+        {
+            perror("select()");
+            exit(1);
+        }
+
+        if (FD_ISSET(listenfd, &rset))
+        {
+            clilen = sizeof(cliaddr);
+
+            connfd = accept(listenfd, (struct sockaddr *)&cliaddr, &clilen);
+            if (connfd < 0)
+            {
+                perror("accept()");
+                continue;
+            }
+            char cliaddr_str[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, (void *)&cliaddr.sin_addr, cliaddr_str, INET_ADDRSTRLEN);
+            fprintf(stdout, "received from %s:%d\n", cliaddr_str, htons(cliaddr.sin_port));
+
+            maxfdCnt = max(maxfdCnt, connfd);
+            FD_SET(connfd, &fdsets);
+
+            int i;
+            for (i = 0; i < FD_SETSIZE; i++)
+            {
+                if (clients[i] == -1)
+                {
+                    clients[i] = connfd;
+                    break;
+                }
+            }
+            if (i == FD_SETSIZE)
+            {
+                fprintf(stderr, "too many clients!\n");
+                exit(1);
+            }
+
+            if (i > maxClientCnt)
+                maxClientCnt = i;
+
+            --nread;
+            if (nread <= 0) //如果select捕获到底描述符已经处理完了【只有listenfd】，那么直接返回
+                continue;
+        }
+
+        for (int i = 0; i <= maxClientCnt; i++)
+        {
+            if (clients[i] < 0)
+                continue;
+
+            if (FD_ISSET(clients[i], &rset))
+            {
+                ssize_t n;
+                char buf[MAXLINE];
+
+            again:
+                if ((n = read(clients[i], buf, MAXLINE)) > 0)
+                {
+                    writen(clients[i], buf, n);
+                }
+                else if (n < 0 && errno == EINTR)
+                    goto again;
+                else if (n == 0)
+                {
+                    FD_CLR(clients[i], &fdsets);
+                    close(clients[i]);
+                    clients[i] = -1;
+                }
+            }
+            --nread;
+            if (nread <= 0)
+                break;
+        }
+    }
+}
 
 ```
+
+# 7. pselect的使用  
+
+```
+int pselect(int nfds, fd_set *readfds, fd_set *writefds,
+                   fd_set *exceptfds, const struct timespec *timeout,
+                   const sigset_t *sigmask);
+
+```
+
+
+pselect和select的区别有3点：   
+
+1. pselect使用timespec结构体来作为时间参数而select使用timeval，精度更高  
+  
+2. pselect不会修改timespec的值，但是select会修改timeval的值（select在linux上的实现和posix不符，posix要求不修改）  
+3. pselect多了一个信号掩码的参数   
+
+pselect如果设置信号掩码之后的执行过程如下：   
+（1）首先使用sigmask参数中的信号掩码来替换当前进程的信号掩码值  
+（2）执行select函数 【此过程不会被sigmask中设置的信号打断】   
+（3）恢复进程原先的信号掩码值  
+
+注意pselect并不是=select加上(1)(3)的直接封装，此处仅仅是告知其作用，pselect相当于select这3步的原子操作   
+
+
+![20150910170548939](https://user-images.githubusercontent.com/7200719/175806736-0cb410a4-b10b-4d6d-af01-ac94404f8f6d.png)
+
+
+
+
+
 
 
 
