@@ -408,6 +408,7 @@ pselect如果设置信号掩码之后的执行过程如下：
 
 ![20150910170548939](https://user-images.githubusercontent.com/7200719/175806736-0cb410a4-b10b-4d6d-af01-ac94404f8f6d.png)
 
+![20150910170559166](https://user-images.githubusercontent.com/7200719/175806777-d00eea98-d12a-4c5d-8c79-d56886f33311.png)
 
 
 
