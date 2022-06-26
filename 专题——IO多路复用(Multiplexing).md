@@ -70,7 +70,7 @@ select中间的三个参数分别标识监听： 读、写、异常（描述符�
   （4）socket出错了（内部有一个错误标志位存在）  
 
 - 写集合：  
-  （1）
+  基本和读集合类似，不过缓冲区是写出缓冲区
 
 备注：如果socket出错，那么socket被认为是read和write set集合都被设置   
 
@@ -81,7 +81,166 @@ tips：select的中间这三个参数是值-结果参数（value-result）因此
 
 第一个参数nfds，是描述符最大值+1,这样主要是方便内核遍历的过程中for循环有一个上限值   
 
-# 4. 使用select改进之前的echo程序   
+# 4. 使用select改进之后的echo程序   
+
+客户端的修改：   
+
+```
+int max(int fd1, int fd2)
+{
+    return fd1 > fd2 ? fd1 : fd2;
+}
+
+static void str_cli(FILE *fp, int sockfd)
+{
+    char sendline[MAXLINE], recvline[MAXLINE];
+    fd_set rdset;
+
+    while (true)
+    {
+        FD_ZERO(&rdset);
+        FD_SET(fileno(fp), &rdset);
+        FD_SET(sockfd, &rdset);
+
+        int err = select(max(fileno(fp), sockfd) + 1, &rdset, NULL, NULL, NULL);
+        if (err < 0)
+        {
+            perror("select()");
+            exit(1);
+        }
+
+        if (FD_ISSET(sockfd, &rdset))
+        {
+            if (readline(sockfd, recvline, MAXLINE) == 0)
+            {
+                fprintf(stderr, "str_cli: server terminated prematurely!\n");
+                exit(1);
+            }
+            fputs(recvline, stdout);
+        }
+
+        if (FD_ISSET(fileno(fp), &rdset))
+        {
+            if (fgets(sendline, MAXLINE, fp) != NULL)
+            {
+                writen(sockfd, sendline, strlen(sendline));
+            }
+        }
+    }
+}
+
+```
+
+# 5. 继续改进  
+
+以上程序有两个缺陷：   
+1. 如果输入是重定向而不是从命令行输入，那么可能导致打印出来的数据丢失（原因在于我们发送完数据之后直接close关闭了套接字，后续可能还有来自服务端的数据并无法接收）   
+2. 我们使用stdio，stdio自身带有缓冲区，它们的缓冲区和select的作用会有不协调的地方。比如可能出现这样一种现象：我们的缓冲区中明明有数据，但是还是阻塞在select 
+
+解决方案：  
+1. 使用socket的半关闭 shutdown调用   
+2. 不要使用stdio，直接使用sysio   
+
+```
+static void str_cli(FILE *fp, int sockfd)
+{
+    char buf[MAXLINE];
+    fd_set rdset;
+    bool stdio_eof = false;
+    int n;
+
+    while (true)
+    {
+        FD_ZERO(&rdset);
+
+        if (false == stdio_eof)
+            FD_SET(fileno(fp), &rdset);
+
+        FD_SET(sockfd, &rdset);
+
+        int err = select(max(fileno(fp), sockfd) + 1, &rdset, NULL, NULL, NULL);
+        if (err < 0)
+        {
+            perror("select()");
+            exit(1);
+        }
+
+        if (FD_ISSET(sockfd, &rdset))
+        {
+            if (0 == (n = read(sockfd, buf, MAXLINE)))
+            {
+                if (true == stdio_eof)
+                {
+                    return;
+                }
+                else
+                {
+                    fprintf(stderr, "str_cli: server terminated prematurely!\n");
+                    exit(1);
+                }
+            }
+            else if (n < 0)
+            {
+                perror("read()");
+                exit(1);
+            }
+            writen(STDOUT_FILENO, buf, n);
+        }
+
+        if (FD_ISSET(fileno(fp), &rdset))
+        {
+            if (0 == (n = read(fileno(fp), buf, MAXLINE)))
+            {
+                stdio_eof = true;
+                shutdown(sockfd, SHUT_WR);
+                FD_CLR(fileno(fp), &rdset);
+                continue;
+            }
+            else if (n < 0)
+            {
+                if (EINTR == errno)
+                {
+                    continue;
+                }
+                else
+                {
+                    perror("read()");
+                    exit(1);
+                }
+            }
+
+            writen(sockfd, buf, n);
+        }
+    }
+}
+
+``` 
+
+# 6. 修改服务端程序  
+
+服务端如何从多进程修改成IO-Multiplexing呢？ 通过书上的程序，我们知道：   
+（1）使用一个FD_SETSIZE大小的数组来存储当前已经连接的客户端  
+（2）跟踪当前需要监听的文件描述符的最大值   
+
+对于（2）很好理解，因为我们需要传一个参数给select函数，但是对于1稍微有点绕。我最初的想法是：我们可以只用一个数组array，这个数据用来存储文件描述符，并且通过读取文件描述符的值来获取rset。也就是说每次构造rset的时候遍历一遍这个数组array，就得到rset去设置select中的read-set参数    
+
+后来我想了想，发现如果不单独使用一个数组client（就像书中的做法）来记录当前正在通信的客户端的话，用这个array数组记录的话，处理起来有点麻烦。因为我们不确定进程中的其他文件描述符的状况（比如是否有0,1,2被打开着）因此我们在使用array构建rset的时候就需要额外的判断，另外我们每次构造rset都遍历一遍数组效率也有点低   
+
+```
+
+```
+
+
+
+
+
+
+
+
+
+
+
+  
 
 
 
