@@ -129,13 +129,242 @@ int epoll_wait(int epfd, struct epoll_event *evlist, int maxevents, int timeout)
 
 ```
 
+static void str_cli(FILE *fp, int sockfd)
+{
+    char buf[MAXLINE];
+    fd_set rdset;
+    bool stdio_eof = false;
+    int n;
+
+    // struct pollfd pfds[2];
+    int epfd = epoll_create(5);
+    if (epfd < 0)
+    {
+        perror("epoll_create()");
+        exit(1);
+    }
+
+    // add socketfd
+    struct epoll_event sockevent;
+    sockevent.events = EPOLLIN;
+    sockevent.data.fd = sockfd;
+    int err = epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &sockevent);
+    if (err < 0)
+    {
+        perror("epoll_ctl()");
+        exit(1);
+    }
+
+    // add file fd
+    struct epoll_event fileevent;
+    fileevent.events = EPOLLIN;
+    fileevent.data.fd = fileno(fp);
+    err = epoll_ctl(epfd, EPOLL_CTL_ADD, fileno(fp), &fileevent);
+    if (err < 0)
+    {
+        perror("epoll_ctl()");
+        exit(1);
+    }
+
+    struct epoll_event revents[FDNUM];
+
+    while (true)
+    {
+        int nread = epoll_wait(epfd, revents, FDNUM, -1);
+        if (nread < 0)
+        {
+            if (nread == EINTR)
+            {
+                continue;
+            }
+
+            perror("epoll_wait()");
+            exit(1);
+        }
+
+        for (int i = 0; i < FDNUM; i++)
+        {
+            if (revents[i].data.fd == sockfd && (revents[i].events & EPOLLIN))
+            {
+                if (0 == (n = read(sockfd, buf, MAXLINE)))
+                {
+                    if (true == stdio_eof)
+                    {
+                        return;
+                    }
+                    else
+                    {
+                        fprintf(stderr, "str_cli: server terminated prematurely!\n");
+                        exit(1);
+                    }
+                }
+                else if (n < 0)
+                {
+                    perror("read()");
+                    exit(1);
+                }
+                writen(STDOUT_FILENO, buf, n);
+            }
+
+            if (revents[i].data.fd == fileno(fp) && (revents[i].events & EPOLLIN))
+            {
+                if (0 == (n = read(fileno(fp), buf, MAXLINE)))
+                {
+                    stdio_eof = true;
+                    shutdown(sockfd, SHUT_WR);
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, fileno(fp), NULL);
+                    continue;
+                }
+                else if (n < 0)
+                {
+                    if (EINTR == errno)
+                    {
+                        continue;
+                    }
+                    else
+                    {
+                        perror("read()");
+                        exit(1);
+                    }
+                }
+
+                writen(sockfd, buf, n);
+            }
+        }
+    }
+}
+
 ```
 
 服务端  
 
 ```
+int main(int argc, char **argv)
+{
+    int listenfd, connfd;
+    pid_t childpid;
+    struct sockaddr_in cliaddr, servaddr;
+    socklen_t clilen;
+    int err;
+
+    listenfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenfd < 0)
+    {
+        perror("socket()");
+        exit(1);
+    }
+
+    bzero(&servaddr, sizeof(servaddr));
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_port = htons(SERV_PORT);
+    servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    err = bind(listenfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
+    if (err < 0)
+    {
+        perror("bind()");
+        exit(1);
+    }
+
+    err = listen(listenfd, LISTENQ);
+    if (err < 0)
+    {
+        perror("listen()");
+        exit(1);
+    }
+
+    int epfd = epoll_create1(0);
+    if (epfd < 0)
+    {
+        perror("epfd");
+        exit(1);
+    }
+
+    struct epoll_event listen_event;
+    listen_event.events = EPOLLIN;
+    listen_event.data.fd = listenfd;
+    err = epoll_ctl(epfd, EPOLL_CTL_ADD, listenfd, &listen_event);
+
+    int maxClientValue = 1;
+    struct epoll_event revents[MAXFDS];
+
+    while (true)
+    {
+        int nread = epoll_wait(epfd, revents, maxClientValue, -1);
+
+        if (nread < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            perror("poll()");
+            exit(1);
+        }
+
+        for (int i = 0; i < nread; i++)
+        {
+            struct epoll_event one_event = revents[i];
+
+            if (one_event.data.fd == listenfd && (one_event.events & EPOLLIN))
+            {
+                clilen = sizeof(cliaddr);
+
+                connfd = accept(listenfd, (struct sockaddr *)&cliaddr, &clilen);
+                if (connfd < 0)
+                {
+                    perror("accept()");
+                    continue;
+                }
+                char cliaddr_str[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, (void *)&cliaddr.sin_addr, cliaddr_str, INET_ADDRSTRLEN);
+                fprintf(stdout, "received from %s:%d\n", cliaddr_str, htons(cliaddr.sin_port));
+
+                struct epoll_event new_connect;
+                new_connect.data.fd = connfd;
+                new_connect.events = EPOLLIN;
+                epoll_ctl(epfd, EPOLL_CTL_ADD, connfd, &new_connect);
+
+                maxClientValue++;
+                if (maxClientValue > MAXFDS)
+                {
+                    fprintf(stderr, "too many clients!\n");
+                    exit(1);
+                }
+            }
+            else
+            {
+                ssize_t n;
+                char buf[MAXLINE];
+
+            again:
+                if ((n = read(one_event.data.fd, buf, MAXLINE)) > 0)
+                {
+                    writen(one_event.data.fd, buf, n);
+                }
+                else if (n < 0)
+                {
+                    if (errno == EINTR)
+                        goto again;
+                    else
+                    {
+                        fprintf(stderr, "client abort!\n");
+                        close(one_event.data.fd);
+                        maxClientValue--;
+                    }
+                }
+                else if (n == 0)
+                {
+                    fprintf(stdout, "client terminated.\n");
+                    close(one_event.data.fd);
+                    maxClientValue--;
+                }
+            }
+        }
+    }
+}
 
 ```
+
+
 
 
 
