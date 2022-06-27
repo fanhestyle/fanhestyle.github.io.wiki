@@ -180,7 +180,51 @@ UDP的connect其实并没有做太多的事情（肯定不像tcp那样做三次�
 
 tips: 如果对一个未connect的UDP调用write去写会发生错误，返回ENOTCONN， 另外对于未CONNECT的UDP套接字调用sendto的时候，在BSD的socket实现内部其实也是先connect再断开connect这样来处理的    
 
-# 5. 使用connect改进之前的程序  
+# 5. 使用connect改进之后的程序  
+
+相对于之前改变不多，主要有2处：  
+1. 添加了connect调用   
+2. 原来的recvfrom和sendto修改为read和write  
+
+```
+static void dg_cli(FILE *fp, int sockfd, struct sockaddr *paddr, socklen_t paddr_len)
+{
+    int n;
+    char buf[BUFF_SIZE];
+    char recv[BUFF_SIZE + 1];
+
+    int err = connect(sockfd,paddr,paddr_len);
+    if(err < 0){
+        perror("connect()");
+        exit(1);
+    }
+    
+    while (NULL != fgets(buf, BUFF_SIZE, fp))
+    {
+        n = write(sockfd, buf, strlen(buf));
+        if (n < 0)
+        {
+            perror("write()");
+            exit(1);
+        }
+        n = read(sockfd, recv, BUFF_SIZE);
+        if (n < 0)
+        {
+            perror("read()");
+            exit(1);
+        }
+        recv[n] = '\0';
+        fputs(recv, stdout);
+    }
+}
+```
+
+tips: connect还有一个副作用：当我们connect一个远端的ip地址和端口时，我们本地的UDP的ip地址会查询路由表中和远程connect的ip相连的路由（如果客户端有多个网络接口的话，那么客户端发送UDP的本地ip地址也就确定了）   
+
+
+
+
+
 
 
 
