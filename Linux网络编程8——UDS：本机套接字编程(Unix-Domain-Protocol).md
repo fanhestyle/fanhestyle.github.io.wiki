@@ -404,8 +404,246 @@ int main()
 
 # 8. 进程间传递文件描述符  
 
+首先我们要清楚：发送文件描述符可不是简单的发送一个描述符的整数值，而是需要在接收到进程创建文件描述符，并且让文件描述符指向内存中的文件结构  
+
+另外为什么需要进程间传递文件描述符？ 一个典型的应用场景是A程序没有权限打开一个文件file，但是B程序可以，于是我们让A程序通过和B程序进行通信，让B去打开file之后，把file的文件描述符传回给A,这样A就可以读写file了，这样我们可以在A程序的一侧做一些权限的管理等功能，扩展Linux传统的权限验证机制    
 
 
+1. 可以在parent进程中打开文件，fork之后，文件描述符被复制到child进程中   
+2. 使用UDS进行传递（sendmsg）   
+
+本文重点讲述如何使用UDS进行文件描述符的传递（不需要进程间有关系，任意两个进程之间都可以）   
+
+示例程序： 实现一个类似于cat的命令，可以将一个文件中的内容打印在标准输出上   
+
+为了演示传递file descriptor我们不是直接用open打开一个文件，得到它的描述符，然后直接read并write到stdout上，而是fork一个子进程，在子进程中打开文件，把文件描述符传递给父进程，父进程再read并write到stdout上，也就是绕一圈，不用自己打开文件，而是交由子进程打开（示例程序中子进程使用一个独立的可执行文件，父进程fork之后exec运行这个子进程）  
+  
+
+单独的子进程程序：  
+
+```
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static ssize_t write_fd(int fd, void *ptr, size_t nbytes, int sendfd)
+{
+    struct msghdr msg;
+    struct iovec iov[1];
+
+    union {
+        struct cmsghdr cm;
+        char control[CMSG_SPACE(sizeof(int))];
+    } control_un;
+
+    struct cmsghdr *cmptr;
+
+    msg.msg_control = control_un.control;
+    msg.msg_controllen = sizeof(control_un.control);
+
+    cmptr = CMSG_FIRSTHDR(&msg);
+    cmptr->cmsg_len = CMSG_LEN(sizeof(int));
+    cmptr->cmsg_level = SOL_SOCKET;
+    cmptr->cmsg_type = SCM_RIGHTS;
+    *((int *)CMSG_DATA(cmptr)) = sendfd;
+
+    msg.msg_name = NULL;
+    msg.msg_namelen = 0;
+
+    iov[0].iov_base = ptr;
+    iov[0].iov_len = nbytes;
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    return (sendmsg(fd, &msg, 0));
+}
+
+int main(int argc, char **argv)
+{
+    int fd;
+    if (argc != 4)
+    {
+        fprintf(stderr, "usage: %s <sockfd#> <filename> <mode>\n", argv[0]);
+        exit(1);
+    }
+
+    if ((fd = open(argv[2], atoi(argv[3]))) < 0)
+    {
+        exit((errno > 0) ? errno : 255);
+    }
+
+    if (write_fd(atoi(argv[1]), "", 1, fd) < 0)
+    {
+        exit((errno > 0) ? errno : 255);
+    }
+
+    exit(0);
+}
+```
+
+父进程的代码   
+
+```
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define BUFFSIZE 1024
+
+ssize_t read_fd(int fd, void *ptr, size_t nbytes, int *recvfd)
+{
+    struct msghdr msg;
+    struct iovec iov[1];
+    ssize_t n;
+
+    union {
+        struct cmsghdr cm;
+        char control[CMSG_SPACE(sizeof(int))];
+    } control_un;
+
+    struct cmsghdr *cmptr;
+
+    msg.msg_control = control_un.control;
+    msg.msg_controllen = sizeof(control_un.control);
+    msg.msg_name = NULL;
+    msg.msg_namelen = 0;
+
+    iov[0].iov_base = ptr;
+    iov[0].iov_len = nbytes;
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    if ((n = recvmsg(fd, &msg, 0)) <= 0)
+    {
+        return n;
+    }
+
+    if ((cmptr = CMSG_FIRSTHDR(&msg)) != NULL && cmptr->cmsg_len == CMSG_LEN(sizeof(int)))
+    {
+        if (cmptr->cmsg_level != SOL_SOCKET)
+        {
+            fprintf(stderr, "control level != SOL_SOCKET");
+            exit(1);
+        }
+
+        if (cmptr->cmsg_type != SCM_RIGHTS)
+        {
+            fprintf(stderr, "control type !=  SCM_RIGHTS\n");
+            exit(1);
+        }
+
+        *recvfd = *((int *)CMSG_DATA(cmptr));
+    }
+    else
+        *recvfd = -1;
+
+    return n;
+}
+
+int my_open(const char *pathname, int mode)
+{
+    int fd, sockfd[2], status;
+
+    pid_t childpid;
+    char c, argsockfd[10], argmode[10];
+
+    socketpair(AF_LOCAL, SOCK_STREAM, 0, sockfd);
+
+    if ((childpid = fork()) == 0)
+    {
+        close(sockfd[0]);
+        snprintf(argsockfd, sizeof(argsockfd), "%d", sockfd[1]);
+        snprintf(argmode, sizeof(argmode), "%d", mode);
+        execl("./openfile", "openfile", argsockfd, pathname, argmode, (char *)NULL);
+        perror("execl error");
+        exit(1);
+    }
+    close(sockfd[1]);
+    waitpid(childpid, &status, 0);
+
+    if (WIFEXITED(status) == 0)
+    {
+        fprintf(stderr, "child did not terminate\n");
+        exit(1);
+    }
+
+    if ((status = WEXITSTATUS(status)) == 0)
+    {
+        read_fd(sockfd[0], &c, 1, &fd);
+    }
+    else
+    {
+        errno = status;
+        fd = -1;
+    }
+
+    close(sockfd[0]);
+    return (fd);
+}
+
+int main(int argc, char **argv)
+{
+    int fd, n;
+    char buff[BUFFSIZE];
+
+    if (argc != 2)
+    {
+        fprintf(stderr, "usage: %s <pathname>\n", argv[0]);
+        exit(1);
+    }
+
+    if ((fd = my_open(argv[1], O_RDONLY)) < 0)
+    {
+        fprintf(stderr, "cannot open %s\n", argv[1]);
+    }
+
+    while ((n = read(fd, buff, BUFFSIZE)) > 0)
+    {
+        write(STDOUT_FILENO, buff, n);
+    }
+
+    exit(0);
+}
+```
+
+# 9. 传递进程间的权限
+
+某些时候我们在客户端进程访问服务端的时候，服务端根据客户端的权限来执行一些动作，那么我们可否把客户端进程的UID、GID等权限传递给服务端呢？ 是可以通过传递ancillary数据的方式做到这一点，在UNP一书中使用的是Freebsd的例子，这个例子使用的结构体是
+
+```
+struct cmsgcred {
+    pid_t   cmcred_pid;          /* PID of sending process */
+    uid_t   cmcred_uid;          /* real UID of sending process */
+    uid_t   cmcred_euid;         /* effective UID of sending process */
+    gid_t   cmcred_gid;          /* real GID of sending process */
+    short   cmcred_ngroups;      /* number or groups */
+    gid_t   cmcred_groups[CMGROUP_MAX];     /* groups */
+};
+```
+在Linux中没有这个结构，但是Linux也提供了类似的功能，使用
+
+```
+struct ucred {
+    pid_t pid;    /* process ID of the sending process */
+    uid_t uid;    /* user ID of the sending process */
+    gid_t gid;    /* group ID of the sending process */
+};
+```
+方式也是类似的，由于书本中的例子无法在Linux上编译，先暂时跳过这个例子 
+
+参考：[Identify program that connects to a Unix Domain Socket](https://stackoverflow.com/questions/8104904/identify-program-that-connects-to-a-unix-domain-socket)
 
 
 
