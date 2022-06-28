@@ -159,6 +159,55 @@ tips： **writev的写入多个缓冲区是一个原子操作**
 
 ## 3.3  recvmsg 和 sendmsg  
 
+![io-read-write](https://user-images.githubusercontent.com/7200719/176088403-a063c2dd-4a4e-4c24-abfa-a86fc3a630f6.png)
+
+以上这些API的差异细则   
+![截图 2022-06-28 11-53-15](https://user-images.githubusercontent.com/7200719/176088472-cd8620af-2f42-4490-9d3e-f7e6c403c776.png)
+
+我们可以看到 recvmsg 和 sendmsg的特点是它们可以接受 ancillary 数据，ancillary数据又被称为控制信息（control message）
+
+
+# 4. Ancillary数据（控制信息）  
+
+这些控制数据存储在recvmsg/sendmsg的msg_control类型变量的参数中，该参数提供了一块buffer让内核可以写一些数据返回给应用进程，写入数据的格式是  
+
+```
+struct cmsghdr{ 
+  size_t  cmsg_len;
+  int     cmsg_level;
+  int     cmsg_type;
+  unsigned char cmsg_data[];j
+};
+```
+也就是说这块区域可以存在多个cmsghdr类型的变量，并且它们依次从前到后排列（由于它们之间可能会存在padding，因此最好的方法是使用系统提供的一些宏来读取这些信息），可以使用宏来读取这里面的内容    
+
+![截图 2022-06-28 14-29-47](https://user-images.githubusercontent.com/7200719/176108802-a282835c-f168-4d42-8a1c-1fdbf5f833f0.png)
+
+使用伪代码如下图所示：  
+
+```
+struct msghdr msg;
+struct cmsghdr *cmsgptr;
+/* fill in msg structure */
+/* call recvmsg() */
+for (cmsgptr = CMSG_FIRSTHDR(&msg); 
+        cmsgptr != NULL; 
+        cmsgptr = CMSG_NXTHDR(&msg, cmsgptr))
+{
+    if (cmsgptr->cmsg_level == ... && cmsgptr->cmsg_type == ...)
+    {
+        u_char *ptr;
+    }
+}
+```
+那么，有哪些信息是放在这个ancillary里面的呢？（有哪些控制信息是放在这里面的呢？实际上recvmsg这种API设计的根本目的在于之前其他类型的read和write没有提供一个机制让内核返回一些除了数据之外的信息），包含的内容如下：  
+
+![截图 2022-06-28 14-39-43](https://user-images.githubusercontent.com/7200719/176110984-bed82114-3851-43b9-908c-1f756a81ead0.png)
+
+
+
+
+
 
 
 
